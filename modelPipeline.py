@@ -5,9 +5,13 @@ from sklearn.model_selection import GridSearchCV
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import roc_auc_score , accuracy_score , average_precision_score , confusion_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
+import mlflow
+
+
+mlflow.set_experiment("Warranty_Ai")
 
 DATA_PATH = "warranty_company_synthetic.csv"
 
@@ -126,9 +130,13 @@ cat_features = ["vehicle_group", "claim_type", "model", "model_year"]
 X = claim_df[num_features+cat_features + line_desc_features]
 y = claim_df["is_bad"]
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42, stratify=y
-)
+# X_train, X_test, y_train, y_test = train_test_split(
+#    X, y, test_size=0.2, random_state=42, stratify=y)
+
+cutoff = claim_df["reg_date"].quantile(0.8)
+train_mask = claim_df["reg_date"] <= cutoff
+X_train, y_train = X[train_mask], y[train_mask]
+X_test,  y_test  = X[~train_mask], y[~train_mask]
 
 print("=== uni-AUC (train) — hangi feature sinyal tasiyor? ===")
 for c in num_features:
@@ -146,16 +154,33 @@ pipe = Pipeline(steps=[
 ])
 
 param_grid = {
-    "model__max_depth" : [10,20,None],
-    "model__n_estimators" : [200,400],
+    "model__n_estimators": [300],
+    "model__max_depth": [8, 12, 20],
+    "model__min_samples_leaf": [1, 20, 50],    
+    "model__max_features": ["sqrt", 0.5],  
 }
 
 grid = GridSearchCV(pipe,param_grid=param_grid,cv=4,n_jobs=-1,scoring="average_precision")
 
-grid.fit(X_train,y_train)
 
-print("En iyi parametreler:", grid.best_params_)
-y_pred = grid.predict(X_test)
 
-roc_auc_score = roc_auc_score(y_test,y_pred)
-print(roc_auc_score)
+with mlflow.start_run(run_name="random_forest_baseline"):
+
+    grid.fit(X_train,y_train)
+
+    proba = grid.predict_proba(X_test)[:, 1]
+    y_pred  = grid.predict(X_test)
+
+    roc    = roc_auc_score(y_test, proba)
+    pr_auc = average_precision_score(y_test, proba)   
+    acc    = accuracy_score(y_test, y_pred)            
+    cm     = confusion_matrix(y_test, y_pred)
+
+    mlflow.log_params(grid.best_params_)
+    mlflow.log_metric("roc_auc", roc)
+    mlflow.log_metric("pr_auc",  pr_auc)
+    mlflow.log_metric("accuracy", acc)
+
+    print("ROC-AUC:", round(roc, 3))
+    print("PR-AUC :", round(pr_auc, 3), " (baz oran", round(y_test.mean(), 3), ")")
+    print("Confusion matrix:\n", cm)
