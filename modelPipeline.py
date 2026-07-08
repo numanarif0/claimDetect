@@ -1,14 +1,16 @@
 import pandas as pd
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder , StandardScaler
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV ,RandomizedSearchCV
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import roc_auc_score , accuracy_score , average_precision_score , confusion_matrix
+from sklearn.metrics import roc_auc_score , accuracy_score , average_precision_score , confusion_matrix , ConfusionMatrixDisplay ,classification_report ,precision_score
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 import mlflow
+import matplotlib.pyplot as plt
+from scipy.stats import randint
 
 
 mlflow.set_experiment("Warranty_Ai")
@@ -130,13 +132,13 @@ cat_features = ["vehicle_group", "claim_type", "model", "model_year"]
 X = claim_df[num_features+cat_features + line_desc_features]
 y = claim_df["is_bad"]
 
-# X_train, X_test, y_train, y_test = train_test_split(
-#    X, y, test_size=0.2, random_state=42, stratify=y)
+X_train, X_test, y_train, y_test = train_test_split(
+X, y, test_size=0.2, random_state=42, stratify=y)
 
-cutoff = claim_df["reg_date"].quantile(0.8)
-train_mask = claim_df["reg_date"] <= cutoff
-X_train, y_train = X[train_mask], y[train_mask]
-X_test,  y_test  = X[~train_mask], y[~train_mask]
+#cutoff = claim_df["reg_date"].quantile(0.8)
+#train_mask = claim_df["reg_date"] <= cutoff
+#X_train, y_train = X[train_mask], y[train_mask]
+#X_test,  y_test  = X[~train_mask], y[~train_mask]
 
 print("=== uni-AUC (train) — hangi feature sinyal tasiyor? ===")
 for c in num_features:
@@ -145,6 +147,7 @@ for c in num_features:
     print(f"  {c:28s} {round(max(a, 1 - a), 3)}")
 print("(0.5=sinyal yok | >0.55 anlamli | >0.6 iyi)\n")
 
+#bunu split önüne atılcak
 prep = ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore",sparse_output=False),cat_features),
                           ("num",SimpleImputer(strategy="median"),num_features),
                           ("txt", TfidfVectorizer(max_features=200, min_df=5), "claim_line_desc"),])
@@ -152,34 +155,43 @@ pipe = Pipeline(steps=[
     ("prep" , prep),
     ("model" , RandomForestClassifier(random_state =42, class_weight="balanced")),
 ])
-
-param_grid = {
-    "model__n_estimators": [300],
-    "model__max_depth": [8, 12, 20],
-    "model__min_samples_leaf": [1, 20, 50],    
-    "model__max_features": ["sqrt", 0.5],  
+param_dist = {
+    "model__n_estimators": randint(200,500),
+    "model__max_depth": [8, 12, 20, None],
+    "model__min_samples_leaf": randint(1,60),    
+    "model__max_features": ["sqrt", 0.5, 0.8],  
 }
-
-grid = GridSearchCV(pipe,param_grid=param_grid,cv=4,n_jobs=-1,scoring="average_precision")
+search = RandomizedSearchCV(pipe,param_dist,n_iter=25,cv=4,n_jobs=-1,scoring="average_precision",random_state=42)
 
 
 
 with mlflow.start_run(run_name="random_forest_baseline"):
 
-    grid.fit(X_train,y_train)
+    search.fit(X_train,y_train)
 
-    proba = grid.predict_proba(X_test)[:, 1]
-    y_pred  = grid.predict(X_test)
+    proba = search.predict_proba(X_test)[:, 1]
+    y_pred  = search.predict(X_test)
 
     roc    = roc_auc_score(y_test, proba)
     pr_auc = average_precision_score(y_test, proba)   
     acc    = accuracy_score(y_test, y_pred)            
     cm     = confusion_matrix(y_test, y_pred)
+    precision = precision_score(y_test,y_pred,zero_division=0)
 
-    mlflow.log_params(grid.best_params_)
+    mlflow.log_params(search.best_params_)
     mlflow.log_metric("roc_auc", roc)
     mlflow.log_metric("pr_auc",  pr_auc)
     mlflow.log_metric("accuracy", acc)
+    mlflow.log_metric("precision",precision)
+
+    fig, ax = plt.subplots()
+    ConfusionMatrixDisplay(cm, display_labels=["good", "bad"]).plot(ax=ax, cmap="Blues")
+    mlflow.log_figure(fig, "confusion_matrix.png")
+    plt.close(fig)
+
+    mlflow.log_text(classification_report(y_test, y_pred), "classification_report.txt")
+
+    mlflow.sklearn.log_model(sk_model=search,name="warranty_risk_model")
 
     print("ROC-AUC:", round(roc, 3))
     print("PR-AUC :", round(pr_auc, 3), " (baz oran", round(y_test.mean(), 3), ")")
