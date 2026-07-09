@@ -3,21 +3,22 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder , StandardScaler
 from sklearn.model_selection import GridSearchCV ,RandomizedSearchCV
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+#from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import roc_auc_score , accuracy_score , average_precision_score , confusion_matrix , ConfusionMatrixDisplay ,classification_report ,precision_score , recall_score
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 import mlflow
 import matplotlib.pyplot as plt
-from scipy.stats import randint
+from scipy.stats import randint ,uniform
 
 
 mlflow.set_experiment("Warranty_Ai")
 
-DATA_PATH = "warranty_company_synthetic.csv"
+DATA_PATH = "ford_warranty_synthetic_1m_onay_agirlikli.csv"
 
-BAD_STATUSES = ["MANUEL ONAY", "RED"]                      
+BAD_STATUSES = ["MANUEL_ONAY", "RED"]                      
 
 VAGUE_KEYWORDS = ["DİĞER", "GENEL", "KONTROL", "MUHTELİF"]  
 
@@ -45,6 +46,7 @@ def find_system(text):
 
 df = pd.read_csv(DATA_PATH,encoding="utf-8-sig")
 
+df["cd_claim_status_description"] = (df["cd_claim_status_description"].astype(str).str.upper().str.strip().str.replace(" ","_"))
 df["is_bad"] = df["cd_claim_status_description"].isin(BAD_STATUSES).astype(int)
 
 df["is_part"] = (df["cd_line_type"]==4).astype(int)
@@ -63,13 +65,24 @@ claim_df = df.groupby("sq_claim_id").agg(
     n_parts        = ("is_part", "sum"),
     n_labor        = ("is_labor", "sum"),
     n_details      = ("sq_work_order_detail_id", "nunique"),
-    warranty_share = ("wld_bl_warranty", "mean"),
 ).reset_index()
 
 
 claim_df["wo_open_date"] = pd.to_datetime(claim_df["wo_open_date"])
 claim_df["reg_date"] = pd.to_datetime(claim_df["reg_date"])
 claim_df["reg_delay_days"] = (claim_df["reg_date"]-claim_df["wo_open_date"]).dt.days
+
+claim_df["part_labor_ratio"] =claim_df["n_parts"]/(claim_df["n_labor"]+1)
+claim_df["labor_part_ratio"] =claim_df["n_labor"]/(claim_df["n_parts"]+1)
+claim_df["is_month_end"] = claim_df["wo_open_date"].dt.is_month_end.astype(int)
+
+claim_df["vehicle_age"] = claim_df["wo_open_date"].dt.year - claim_df["model_year"].astype(int)
+
+claim_df["wo_open_month"] = claim_df["wo_open_date"].dt.month
+claim_df["wo_open_dayofweek"] = claim_df["wo_open_date"].dt.dayofweek
+claim_df["wo_open_quarter"] = claim_df["wo_open_date"].dt.quarter
+claim_df["is_weekend"] = claim_df["wo_open_date"].dt.dayofweek.isin([5, 6]).astype(int)
+
 
 desc_df = df.groupby(
     "sq_claim_id")["wo_ch_line_desc"].first().reset_index()
@@ -91,10 +104,12 @@ grp = claim_df.groupby("dealer_id")["is_bad"]
 prior_sum = grp.cumsum() - claim_df["is_bad"]
 prior_cnt = grp.cumcount()
 
-claim_df["dealer_prior_bad_rate"] = prior_sum / prior_cnt
 claim_df["dealer_prior_bad_count"] = prior_cnt
 
-claim_df["dealer_prior_bad_rate"] =  claim_df["dealer_prior_bad_rate"].fillna(claim_df["is_bad"].mean())
+global_bad_rate = claim_df["is_bad"].mean()
+alpha = 20
+claim_df["dealer_prior_bad_rate_smooth"] = (prior_sum + alpha * global_bad_rate) / (prior_cnt + alpha)
+
 
 texts = df.groupby("sq_claim_id").agg(
     ccc = ("ccc_desc", "first"),
@@ -123,33 +138,59 @@ claim_df["claim_line_desc"] = claim_df["claim_line_desc"].fillna("")
 
 line_desc_features = ["claim_line_desc"]
 
+claim_df["vehicle_claim_type"] = (
+    claim_df["vehicle_group"].astype(str) + "_" + claim_df["claim_type"].astype(str)
+)
+
+claim_df["model_age_group"] = (
+    claim_df["model"].astype(str) + "_" + claim_df["vehicle_age_group"].astype(str)
+)
+
 num_features = ["reg_delay_days", "is_dirty_desc", "dealer_prior_bad_rate", "dealer_prior_bad_count",
-                "n_lines", "n_parts", "n_labor", "n_details", "warranty_share", "ccc_wcc_mismatch"]
+                "n_lines", "n_parts", "n_labor", "n_details",  "ccc_wcc_mismatch","part_labor_ratio",
+                "labor_part_ratio","is_month_end","vehicle_age"]
 
 cat_features = ["vehicle_group", "claim_type", "model", "model_year"]
+
+
+for cat in cat_features:
+    claim_df[cat] = claim_df[cat].astype("category")
 
 
 X = claim_df[num_features+cat_features + line_desc_features]
 y = claim_df["is_bad"]
 
-#bunu split önüne atılcak
-prep = ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore",sparse_output=False),cat_features),
-                          ("num",SimpleImputer(strategy="median"),num_features),
-                          ("txt", TfidfVectorizer(max_features=200, min_df=5), "claim_line_desc"),])
+neg,pos = (y==0).sum() , (y==1).sum()
+scale_pos_weight = neg / pos
 
-pipe = Pipeline(steps=[
-    ("prep" , prep),
-    ("model" , RandomForestClassifier(random_state =42, class_weight="balanced")),
-])
+model = XGBClassifier(random_state=42, scale_pos_weight=scale_pos_weight,
+                      eval_metric="aucpr", n_jobs=1, enable_categorical=True)
+
 param_dist = {
-    "model__n_estimators": randint(200,500),
-    "model__max_depth": [8, 12, 20, None],
-    "model__min_samples_leaf": randint(1,60),    
-    "model__max_features": ["sqrt", 0.5, 0.8],  
+    "n_estimators":     randint(200, 600),
+    "max_depth":        randint(3, 10),     
+    "learning_rate":    uniform(0.01, 0.29),  
+    "subsample":        uniform(0.6, 0.4),    
+    "colsample_bytree": uniform(0.6, 0.4),    
+    "min_child_weight": randint(1, 10),
+    "gamma":            uniform(0, 5),         
+    "reg_lambda":       uniform(1, 9),        
 }
 
 X_train, X_test, y_train, y_test = train_test_split(
 X, y, test_size=0.2, random_state=42, stratify=y)
+
+# --- TF-IDF: sadece train'den ogrenilir, ikisi de transform edilir (sizinti yok) ---
+tfidf = TfidfVectorizer(max_features=200, min_df=5)
+tr_mat = tfidf.fit_transform(X_train["claim_line_desc"])
+te_mat = tfidf.transform(X_test["claim_line_desc"])
+txt_cols = [f"txt_{w}" for w in tfidf.get_feature_names_out()]
+tr = pd.DataFrame(tr_mat.toarray(), columns=txt_cols, index=X_train.index)
+te = pd.DataFrame(te_mat.toarray(), columns=txt_cols, index=X_test.index)
+
+# num + cat (category dtype korunur) + tfidf  ->  ham metin kolonu dahil edilmez
+X_train_f = pd.concat([X_train[num_features + cat_features], tr], axis=1)
+X_test_f  = pd.concat([X_test[num_features + cat_features],  te], axis=1)
 
 #cutoff = claim_df["reg_date"].quantile(0.8)
 #train_mask = claim_df["reg_date"] <= cutoff
@@ -165,28 +206,28 @@ print("(0.5=sinyal yok | >0.55 anlamli | >0.6 iyi)\n")
 
 
 
-search = RandomizedSearchCV(pipe,param_dist,n_iter=25,cv=4,n_jobs=-1,scoring="average_precision",random_state=42)
+search = RandomizedSearchCV(model,param_dist,n_iter=25,cv=4,n_jobs=-1,scoring="average_precision",random_state=42)
 
 
 
-with mlflow.start_run(run_name="random_forest_baseline"):
+with mlflow.start_run(run_name="xg-boost-first"):
 
-    search.fit(X_train,y_train)
+    search.fit(X_train_f,y_train)
 
-    proba = search.predict_proba(X_test)[:, 1]
+    proba = search.predict_proba(X_test_f)[:, 1]
 
-    print("esik   precision  recall")
+    #print("esik   precision  recall")
     select_threshold = 0.5
-    selected = False
-    for t in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
-        pred_t = (proba >= t).astype(int)
-        p = precision_score(y_test, pred_t, zero_division=0)
-        r = recall_score(y_test, pred_t)
-        print(f"{t:<6} {p:.3f}      {r:.3f}")
-        if not selected and p >= 0.70:
-            select_threshold = t
-            selected = True
-    print("secilen esik:", select_threshold)
+    #selected = False
+    #for t in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
+    #    pred_t = (proba >= t).astype(int)
+    #    p = precision_score(y_test, pred_t, zero_division=0)
+    #    r = recall_score(y_test, pred_t)
+    #    print(f"{t:<6} {p:.3f}      {r:.3f}")
+    #    if not selected and p >= 0.70:
+    #        select_threshold = t
+    #        selected = True
+    #print("secilen esik:", select_threshold)
 
 
     roc    = roc_auc_score(y_test, proba)
