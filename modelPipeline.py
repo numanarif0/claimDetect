@@ -1,142 +1,238 @@
 import pandas as pd
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder , StandardScaler
-from sklearn.model_selection import GridSearchCV ,RandomizedSearchCV
-from sklearn.compose import ColumnTransformer
-from xgboost import XGBClassifier
-#from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import roc_auc_score , accuracy_score , average_precision_score , confusion_matrix , ConfusionMatrixDisplay ,classification_report ,precision_score , recall_score
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.impute import SimpleImputer
+import numpy as np
 import mlflow
 import matplotlib.pyplot as plt
-from scipy.stats import randint ,uniform
-
+from xgboost import XGBClassifier
+from scipy.stats import randint, uniform
+from sklearn.model_selection import RandomizedSearchCV
+from sklearn.metrics import (roc_auc_score,accuracy_score,average_precision_score,confusion_matrix,ConfusionMatrixDisplay,classification_report,precision_score,recall_score)
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.preprocessing import label_binarize
+from sklearn.utils.class_weight import compute_sample_weight
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.base import clone
 
 mlflow.set_experiment("Warranty_Ai")
 
-DATA_PATH = "ford_warranty_synthetic_1m_onay_agirlikli.csv"
+DATA_PATH = "ford_warranty_synthetic_1m_signal.csv"
+BAD_STATUSES = ["MANUEL_ONAY", "RED"] #manuel onay değil iptal denilebilir asıl veride
 
-BAD_STATUSES = ["MANUEL_ONAY", "RED"]                      
-
-VAGUE_KEYWORDS = ["DİĞER", "GENEL", "KONTROL", "MUHTELİF"]  
-
-SYS_KW = {   
-    "KLIMA":       ["KLIMA","KALORIFER","SOGUT","KOKU","KOMPRESOR","KONDANSER","POLEN","KURUTUCU"],
-    "FREN":        ["FREN","BALATA","DISK","KALIPER","ABS"],
-    "ELEKTRIK":    ["MARS","ARIZA LAMBASI","FAR","AKU","ALTERNATOR","SIGORTA","KABLO","GOSTERGE"],
-    "SANZIMAN":    ["VITES","SANZIMAN","DEBRIYAJ","VOLAN","KAVRAMA"],
-    "SUSPANSIYON": ["DIREKSIYON","TIKIRTI","AMORTISOR","SALINCAK","ROT","RULMAN","YAY"],
-    "MOTOR":       ["EKSANTRIK","ZAMANLAMA","SUBAP","SUPAP","CONTA","KRANK","SILINDIR","HARARET","DUMAN","YAG","MOTOR"],
-}
+VAGUE_KEYWORDS = [  # belirsiz arıza metin örnekleri
+    "DİĞER", "DIGER",
+    "GENEL",
+    "KONTROL",
+    "MUHTELİF", "MUHTELIF",
+    "SES VAR",
+    "ARIZA VAR",
+    "BAKILACAK",
+    "MÜŞTERİ ŞİKAYETİ", "MUSTERI SIKAYETI",
+    "NORMAL DEĞİL", "NORMAL DEGIL",
+]
 
 TR = str.maketrans("İIĞŞÇÖÜ", "IIGSCOU")
+
 
 def norm(t):
     return str(t).upper().translate(TR)
 
 
-def find_system(text):
-    m = norm(text)
-    for sistem, kelimeler in SYS_KW.items():
-        if any(k in m for k in kelimeler):
-            return sistem
-    return "BILINMIYOR"
+df = pd.read_csv(DATA_PATH, encoding="utf-8-sig")
 
-df = pd.read_csv(DATA_PATH,encoding="utf-8-sig")
+df["cd_claim_status_description"] = (
+    df["cd_claim_status_description"]
+    .astype(str)
+    .str.upper()
+    .str.strip()
+    .str.replace(" ", "_", regex=False)
+)
 
-df["cd_claim_status_description"] = (df["cd_claim_status_description"].astype(str).str.upper().str.strip().str.replace(" ","_"))
 df["is_bad"] = df["cd_claim_status_description"].isin(BAD_STATUSES).astype(int)
 
-df["is_part"] = (df["cd_line_type"]==4).astype(int)
-df["is_labor"] = (df["cd_line_type"]==3).astype(int)
+df["is_part"] = (df["cd_line_type"] == 4).astype(int)
+df["is_labor"] = (df["cd_line_type"] == 3).astype(int)
+
+cancellation_cols = [ # İptal kontrol bayrakları burası sizin veriye göre değişebilir
+    "wwo_bl_cancellation",
+    "wd_bl_cancellation",
+    "ccd_bl_cancellation",
+    "cce_bl_cancellation",
+]
+for col in cancellation_cols:
+    df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+
+df["is_cancelled"] = (df[cancellation_cols].max(axis=1) == 1).astype(int)
+
 
 claim_df = df.groupby("sq_claim_id").agg(
-    is_bad         = ("is_bad", "first"),
-    dealer_id      = ("rf_org_unit_id", "first"),
-    wo_open_date   = ("wo_open_date", "first"),
-    reg_date       = ("dt_registration_date", "first"),
-    vehicle_group  = ("cd_vehicle_group", "first"),
-    model          = ("cd_model", "first"),
-    model_year     = ("cd_model_year", "first"),
-    claim_type     = ("cd_claim_type", "first"),
-    n_lines        = ("sq_claim_id", "size"),
-    n_parts        = ("is_part", "sum"),
-    n_labor        = ("is_labor", "sum"),
-    n_details      = ("sq_work_order_detail_id", "nunique"),
+    is_bad=("is_bad", "first"),
+    status=("cd_claim_status_description", "first"),
+    is_cancelled=("is_cancelled", "max"),
+    dealer_id=("rf_org_unit_id", "first"),
+    wo_open_date=("wo_open_date", "first"),
+    reg_date=("dt_registration_date", "first"),
+    vehicle_group=("cd_vehicle_group", "first"),
+    model=("cd_model", "first"),
+    model_year=("cd_model_year", "first"),
+    claim_type=("cd_claim_type", "first"),
+    n_lines=("sq_claim_id", "size"),
+    n_parts=("is_part", "sum"),
+    n_labor=("is_labor", "sum"),
+    n_details=("sq_work_order_detail_id", "nunique"),
 ).reset_index()
 
+claim_df["wo_open_date"] = pd.to_datetime(claim_df["wo_open_date"], errors="coerce")
+claim_df["reg_date"] = pd.to_datetime(claim_df["reg_date"], errors="coerce")
+claim_df["model_year"] = pd.to_numeric(claim_df["model_year"], errors="coerce")
 
-claim_df["wo_open_date"] = pd.to_datetime(claim_df["wo_open_date"])
-claim_df["reg_date"] = pd.to_datetime(claim_df["reg_date"])
-claim_df["reg_delay_days"] = (claim_df["reg_date"]-claim_df["wo_open_date"]).dt.days
+claim_df["reg_delay_days"] = (claim_df["reg_date"] - claim_df["wo_open_date"]).dt.days #kayıt tarihi - claim açılışı
+claim_df["reg_delay_days"] = claim_df["reg_delay_days"].fillna(0).clip(lower=0) 
 
-claim_df["part_labor_ratio"] =claim_df["n_parts"]/(claim_df["n_labor"]+1)
-claim_df["labor_part_ratio"] =claim_df["n_labor"]/(claim_df["n_parts"]+1)
-claim_df["is_month_end"] = claim_df["wo_open_date"].dt.is_month_end.astype(int)
+claim_df["vehicle_age"] = claim_df["wo_open_date"].dt.year - claim_df["model_year"]
+claim_df["vehicle_age"] = claim_df["vehicle_age"].fillna(claim_df["vehicle_age"].median()).clip(lower=0)
 
-claim_df["vehicle_age"] = claim_df["wo_open_date"].dt.year - claim_df["model_year"].astype(int)
+claim_df["vehicle_age_group"] = pd.cut(
+    claim_df["vehicle_age"],
+    bins=[-1, 1, 3, 5, 10, 99],
+    labels=["0-1", "2-3", "4-5", "6-10", "10+"],
+)
 
-claim_df["wo_open_month"] = claim_df["wo_open_date"].dt.month
-claim_df["wo_open_dayofweek"] = claim_df["wo_open_date"].dt.dayofweek
-claim_df["wo_open_quarter"] = claim_df["wo_open_date"].dt.quarter
-claim_df["is_weekend"] = claim_df["wo_open_date"].dt.dayofweek.isin([5, 6]).astype(int)
+claim_df["part_labor_ratio"] = claim_df["n_parts"] / (claim_df["n_labor"] + 1)
+claim_df["labor_part_ratio"] = claim_df["n_labor"] / (claim_df["n_parts"] + 1)
+claim_df["part_share"] = claim_df["n_parts"] / claim_df["n_lines"].replace(0, 1)
+claim_df["is_complex_claim"] = (claim_df["n_lines"] >= 6).astype(int)
+claim_df["only_labor"] = ((claim_df["n_labor"] > 0) & (claim_df["n_parts"] == 0)).astype(int)
 
 
-desc_df = df.groupby(
-    "sq_claim_id")["wo_ch_line_desc"].first().reset_index()
-
-claim_df = claim_df.merge(
-    desc_df,how="left",on="sq_claim_id")
-
+desc_df = df.groupby("sq_claim_id")["wo_ch_line_desc"].first().reset_index()
+claim_df = claim_df.merge(desc_df, how="left", on="sq_claim_id")
+claim_df["wo_ch_line_desc"] = claim_df["wo_ch_line_desc"].fillna("")
 
 claim_df["is_dirty_desc"] = (
     claim_df["wo_ch_line_desc"]
     .astype(str)
-    .str.upper()
-    .str.contains("|".join(VAGUE_KEYWORDS), na=False)
+    .apply(lambda x: any(k in norm(x) for k in VAGUE_KEYWORDS))
 ).astype(int)
-
-claim_df =  claim_df.sort_values("reg_date").reset_index(drop=True)
-
-grp = claim_df.groupby("dealer_id")["is_bad"]
-prior_sum = grp.cumsum() - claim_df["is_bad"]
-prior_cnt = grp.cumcount()
-
-claim_df["dealer_prior_bad_count"] = prior_cnt
-
-global_bad_rate = claim_df["is_bad"].mean()
-alpha = 20
-claim_df["dealer_prior_bad_rate_smooth"] = (prior_sum + alpha * global_bad_rate) / (prior_cnt + alpha)
-
-
-texts = df.groupby("sq_claim_id").agg(
-    ccc = ("ccc_desc", "first"),
-    wcc = ("wcc_desc", "first"),
-).reset_index()
-
-
-texts["ccc_system"] = texts["ccc"].apply(find_system)
-texts["wcc_system"] = texts["wcc"].apply(find_system)
-
-texts["ccc_wcc_mismatch"] = (
-    (texts["ccc_system"] != "BILINMIYOR") &
-    (texts["wcc_system"] != "BILINMIYOR") &
-    (texts["ccc_system"] != texts["wcc_system"])
-).astype(int)
-
-claim_df = claim_df.merge(texts[["sq_claim_id","ccc_wcc_mismatch"]], on="sq_claim_id", how="left")
 
 line_desc_df = df.groupby("sq_claim_id")["wo_ch_line_desc"].apply(
-    lambda s : " ".join(s.dropna().astype(str).unique())
+    lambda s: " ".join(s.dropna().astype(str).unique())
 ).reset_index(name="claim_line_desc")
 
-claim_df = claim_df.merge(line_desc_df,on="sq_claim_id",how="left")
-
+claim_df = claim_df.merge(line_desc_df, on="sq_claim_id", how="left")
 claim_df["claim_line_desc"] = claim_df["claim_line_desc"].fillna("")
 
+claim_df["desc_length"] = claim_df["claim_line_desc"].astype(str).str.len()
+claim_df["desc_word_count"] = claim_df["claim_line_desc"].astype(str).str.split().str.len().fillna(0)
+
 line_desc_features = ["claim_line_desc"]
+
+claim_df = claim_df.sort_values(["reg_date", "sq_claim_id"]).reset_index(drop=True)
+
+claim_df["is_red"] = (claim_df["status"] == "RED").astype(int)
+claim_df["is_manual"] = (claim_df["status"] == "MANUEL_ONAY").astype(int)
+claim_df["is_approved"] = (claim_df["status"] == "ONAY").astype(int)
+
+cutoff = claim_df["reg_date"].quantile(0.8)
+_train_period = claim_df["reg_date"] <= cutoff
+
+alpha = 20
+global_bad_rate = claim_df.loc[_train_period, "is_bad"].mean()
+global_red_rate = claim_df.loc[_train_period, "is_red"].mean()
+global_manual_rate = claim_df.loc[_train_period, "is_manual"].mean()
+global_approved_rate = claim_df.loc[_train_period, "is_approved"].mean()
+global_cancel_rate = claim_df.loc[_train_period, "is_cancelled"].mean()
+
+dealer_group = claim_df.groupby("dealer_id")
+dealer_prior_count = dealer_group.cumcount()
+
+dealer_prior_bad_sum = dealer_group["is_bad"].cumsum() - claim_df["is_bad"]
+dealer_prior_red_sum = dealer_group["is_red"].cumsum() - claim_df["is_red"]
+dealer_prior_manual_sum = dealer_group["is_manual"].cumsum() - claim_df["is_manual"]
+dealer_prior_approved_sum = dealer_group["is_approved"].cumsum() - claim_df["is_approved"]
+dealer_prior_cancel_sum = dealer_group["is_cancelled"].cumsum() - claim_df["is_cancelled"]
+
+claim_df["dealer_prior_bad_count"] = dealer_prior_count
+claim_df["dealer_prior_bad_rate_smooth"] = (dealer_prior_bad_sum + alpha * global_bad_rate) / (dealer_prior_count + alpha)
+claim_df["dealer_prior_red_rate"] = (dealer_prior_red_sum + alpha * global_red_rate) / (dealer_prior_count + alpha)
+claim_df["dealer_prior_manual_rate"] = (dealer_prior_manual_sum + alpha * global_manual_rate) / (dealer_prior_count + alpha)
+claim_df["dealer_prior_approval_rate"] = (dealer_prior_approved_sum + alpha * global_approved_rate) / (dealer_prior_count + alpha)
+claim_df["dealer_prior_withdrawal_rate"] = (dealer_prior_cancel_sum + alpha * global_cancel_rate) / (dealer_prior_count + alpha)
+claim_df["dealer_prior_withdrawal_count"] = dealer_prior_cancel_sum
+
+
+def add_dealer_window_features(dealer_data):
+    dealer_data = dealer_data.sort_values(["reg_date", "sq_claim_id"]).copy()
+    dates = dealer_data["reg_date"].values.astype("datetime64[ns]").astype("int64")
+    row_position = np.arange(len(dealer_data))
+    day_ns = int(pd.Timedelta(days=1).value)
+
+    def window_left(days):
+        return np.searchsorted(dates, dates - days * day_ns, side="left")
+
+    left_30 = window_left(30)
+    left_90 = window_left(90)
+    left_180 = window_left(180)
+
+    count_30 = row_position - left_30
+    count_90 = row_position - left_90
+    count_180 = row_position - left_180
+
+    def previous_window_sum(column, left_positions):
+        values = dealer_data[column].to_numpy()
+        cumulative = np.concatenate([[0], np.cumsum(values)])
+        return cumulative[row_position] - cumulative[left_positions]
+
+    bad_30 = previous_window_sum("is_bad", left_30)
+    bad_180 = previous_window_sum("is_bad", left_180)
+    red_30 = previous_window_sum("is_red", left_30)
+    red_180 = previous_window_sum("is_red", left_180)
+    manual_30 = previous_window_sum("is_manual", left_30)
+    manual_180 = previous_window_sum("is_manual", left_180)
+    cancel_30 = previous_window_sum("is_cancelled", left_30)
+    cancel_180 = previous_window_sum("is_cancelled", left_180)
+
+    previous_count = count_180 - count_30
+    previous_bad = bad_180 - bad_30
+    previous_red = red_180 - red_30
+    previous_manual = manual_180 - manual_30
+    previous_cancel = cancel_180 - cancel_30
+
+    window_alpha = 10
+
+    dealer_data["dealer_claim_count_last_30d"] = count_30
+    dealer_data["dealer_claim_count_last_90d"] = count_90
+    dealer_data["dealer_claim_count_last_180d"] = count_180
+    dealer_data["dealer_claim_count_previous_150d"] = previous_count
+
+    dealer_data["dealer_recent_bad_rate_30d"] = (bad_30 + window_alpha * global_bad_rate) / (count_30 + window_alpha)
+    dealer_data["dealer_recent_red_rate_30d"] = (red_30 + window_alpha * global_red_rate) / (count_30 + window_alpha)
+    dealer_data["dealer_recent_manual_rate_30d"] = (manual_30 + window_alpha * global_manual_rate) / (count_30 + window_alpha)
+    dealer_data["dealer_recent_withdrawal_rate_30d"] = (cancel_30 + window_alpha * global_cancel_rate) / (count_30 + window_alpha)
+
+    dealer_data["dealer_previous_bad_rate"] = (previous_bad + window_alpha * global_bad_rate) / (previous_count + window_alpha)
+    dealer_data["dealer_previous_red_rate"] = (previous_red + window_alpha * global_red_rate) / (previous_count + window_alpha)
+    dealer_data["dealer_previous_manual_rate"] = (previous_manual + window_alpha * global_manual_rate) / (previous_count + window_alpha)
+    dealer_data["dealer_previous_withdrawal_rate"] = (previous_cancel + window_alpha * global_cancel_rate) / (previous_count + window_alpha)
+
+    dealer_data["dealer_bad_rate_change"] = dealer_data["dealer_recent_bad_rate_30d"] - dealer_data["dealer_previous_bad_rate"]
+    dealer_data["dealer_red_rate_change"] = dealer_data["dealer_recent_red_rate_30d"] - dealer_data["dealer_previous_red_rate"]
+    dealer_data["dealer_manual_rate_change"] = dealer_data["dealer_recent_manual_rate_30d"] - dealer_data["dealer_previous_manual_rate"]
+    dealer_data["dealer_withdrawal_rate_change"] = dealer_data["dealer_recent_withdrawal_rate_30d"] - dealer_data["dealer_previous_withdrawal_rate"]
+
+    expected_claim_count_30d = previous_count / 5.0
+    dealer_data["dealer_volume_ratio_30d"] = (count_30 + 1) / (expected_claim_count_30d + 1)
+    dealer_data["dealer_volume_change_log"] = np.log((count_30 + 1) / (expected_claim_count_30d + 1))
+    dealer_data["dealer_volume_anomaly_score"] = (count_30 - expected_claim_count_30d) / np.sqrt(expected_claim_count_30d + 1)
+
+    return dealer_data
+
+
+claim_df = (
+    claim_df
+    .groupby("dealer_id", group_keys=False, observed=True)
+    .apply(add_dealer_window_features, include_groups=False)
+    .reset_index(drop=True)
+)
+
 
 claim_df["vehicle_claim_type"] = (
     claim_df["vehicle_group"].astype(str) + "_" + claim_df["claim_type"].astype(str)
@@ -146,114 +242,236 @@ claim_df["model_age_group"] = (
     claim_df["model"].astype(str) + "_" + claim_df["vehicle_age_group"].astype(str)
 )
 
-num_features = ["reg_delay_days", "is_dirty_desc", "dealer_prior_bad_rate", "dealer_prior_bad_count",
-                "n_lines", "n_parts", "n_labor", "n_details",  "ccc_wcc_mismatch","part_labor_ratio",
-                "labor_part_ratio","is_month_end","vehicle_age"]
+num_features = [
+    "reg_delay_days",
+    "is_dirty_desc",
+    "n_lines",
+    "n_parts",
+    "n_labor",
+    "n_details",
+    "part_labor_ratio",
+    "labor_part_ratio",
+    "part_share",
+    "is_complex_claim",
+    "only_labor",
+    "vehicle_age",
+    "desc_length",
+    "desc_word_count",
 
-cat_features = ["vehicle_group", "claim_type", "model", "model_year"]
+    "dealer_prior_bad_rate_smooth",
+    "dealer_prior_bad_count",
 
+    "dealer_prior_red_rate",
+    "dealer_prior_manual_rate",
+    "dealer_prior_approval_rate",
+
+    "dealer_prior_withdrawal_rate",
+    "dealer_prior_withdrawal_count",
+
+    "dealer_claim_count_last_30d",
+    "dealer_claim_count_last_90d",
+    "dealer_claim_count_last_180d",
+    "dealer_claim_count_previous_150d",
+
+    "dealer_recent_bad_rate_30d",
+    "dealer_recent_red_rate_30d",
+    "dealer_recent_manual_rate_30d",
+    "dealer_recent_withdrawal_rate_30d",
+
+    "dealer_bad_rate_change",
+    "dealer_red_rate_change",
+    "dealer_manual_rate_change",
+    "dealer_withdrawal_rate_change",
+
+    "dealer_volume_ratio_30d",
+    "dealer_volume_change_log",
+    "dealer_volume_anomaly_score",
+]
+
+cat_features = [
+    "vehicle_group",
+    "claim_type",
+    "model",
+    "model_year",
+    "vehicle_age_group",
+    "vehicle_claim_type",
+    "model_age_group",
+]
 
 for cat in cat_features:
     claim_df[cat] = claim_df[cat].astype("category")
 
+for col in num_features:
+    claim_df[col] = pd.to_numeric(claim_df[col], errors="coerce")
+    claim_df[col] = claim_df[col].fillna(claim_df[col].median())
 
-X = claim_df[num_features+cat_features + line_desc_features]
-y = claim_df["is_bad"]
+target_map = {"ONAY": 0, "MANUEL_ONAY": 1, "RED": 2}
+claim_df["target"] = claim_df["status"].map(target_map)
+if claim_df["target"].isna().any():
+    unknown = claim_df.loc[claim_df["target"].isna(), "status"].unique()
+    print("UYARI: bilinmeyen statü atiliyor:", unknown)
+    claim_df = claim_df[claim_df["target"].notna()].reset_index(drop=True)
+claim_df["target"] = claim_df["target"].astype(int)
 
-neg,pos = (y==0).sum() , (y==1).sum()
-scale_pos_weight = neg / pos
+X = claim_df[num_features + cat_features + line_desc_features]
+y = claim_df["target"]                
+y_bin = claim_df["is_bad"]             
 
-model = XGBClassifier(random_state=42, scale_pos_weight=scale_pos_weight,
-                      eval_metric="aucpr", n_jobs=1, enable_categorical=True)
+train_mask = claim_df["reg_date"] <= cutoff
+test_mask = claim_df["reg_date"] > cutoff
 
-param_dist = {
-    "n_estimators":     randint(200, 600),
-    "max_depth":        randint(3, 10),     
-    "learning_rate":    uniform(0.01, 0.29),  
-    "subsample":        uniform(0.6, 0.4),    
-    "colsample_bytree": uniform(0.6, 0.4),    
-    "min_child_weight": randint(1, 10),
-    "gamma":            uniform(0, 5),         
-    "reg_lambda":       uniform(1, 9),        
-}
+X_train = X.loc[train_mask].copy()
+X_test = X.loc[test_mask].copy()
+y_train = y.loc[train_mask].copy()
+y_test = y.loc[test_mask].copy()
 
-X_train, X_test, y_train, y_test = train_test_split(
-X, y, test_size=0.2, random_state=42, stratify=y)
+y_bin_train = y_bin.loc[train_mask].copy()  
 
-# --- TF-IDF: sadece train'den ogrenilir, ikisi de transform edilir (sizinti yok) ---
-tfidf = TfidfVectorizer(max_features=200, min_df=5)
+_lbl = {0: "ONAY", 1: "MANUEL_ONAY", 2: "RED"}
+print("Train claim sayısı:", len(X_train))
+print("Test claim sayısı :", len(X_test))
+print("Train sınıf dağılımı:\n",
+      y_train.value_counts(normalize=True).round(4).rename(_lbl).to_string())
+print("Test  sınıf dağılımı:\n",
+      y_test.value_counts(normalize=True).round(4).rename(_lbl).to_string())
+
+
+tfidf = TfidfVectorizer(
+    max_features=500,
+    min_df=10,
+    ngram_range=(1, 2),
+)
+
 tr_mat = tfidf.fit_transform(X_train["claim_line_desc"])
 te_mat = tfidf.transform(X_test["claim_line_desc"])
-txt_cols = [f"txt_{w}" for w in tfidf.get_feature_names_out()]
+
+txt_cols = [f"txt_{w}"for w in tfidf.get_feature_names_out()]
+
 tr = pd.DataFrame(tr_mat.toarray(), columns=txt_cols, index=X_train.index)
 te = pd.DataFrame(te_mat.toarray(), columns=txt_cols, index=X_test.index)
 
-# num + cat (category dtype korunur) + tfidf  ->  ham metin kolonu dahil edilmez
 X_train_f = pd.concat([X_train[num_features + cat_features], tr], axis=1)
-X_test_f  = pd.concat([X_test[num_features + cat_features],  te], axis=1)
+X_test_f = pd.concat([X_test[num_features + cat_features], te], axis=1)
 
-#cutoff = claim_df["reg_date"].quantile(0.8)
-#train_mask = claim_df["reg_date"] <= cutoff
-#X_train, y_train = X[train_mask], y[train_mask]
-#X_test,  y_test  = X[~train_mask], y[~train_mask]
 
-print("=== uni-AUC (train) — hangi feature sinyal tasiyor? ===")
+sample_weight = compute_sample_weight(class_weight="balanced", y=y_train)
+
+model = XGBClassifier(
+    random_state=42,
+    objective="multi:softprob",
+    eval_metric="mlogloss",
+    n_jobs=1,
+    enable_categorical=True,    
+    tree_method="hist",
+    device="cuda"
+)
+
+param_dist = {
+    "n_estimators": randint(200, 600),
+    "max_depth": randint(3, 10),
+    "learning_rate": uniform(0.01, 0.29),
+    "subsample": uniform(0.6, 0.4),
+    "colsample_bytree": uniform(0.6, 0.4),
+    "min_child_weight": randint(1, 10),
+    "gamma": uniform(0, 5),
+    "reg_lambda": uniform(1, 9),
+}
+
+print("=== uni-AUC (train, binary: bad=MANUEL_ONAY+RED vs ONAY) — feature sinyali ===")
 for c in num_features:
-    vals = X_train[c].fillna(X_train[c].median())     
-    a = roc_auc_score(y_train, vals)
-    print(f"  {c:28s} {round(max(a, 1 - a), 3)}")
-print("(0.5=sinyal yok | >0.55 anlamli | >0.6 iyi)\n")
+    vals = X_train[c].fillna(X_train[c].median())
+    a = roc_auc_score(y_bin_train, vals)
+    print(f"  {c:32s} {round(max(a, 1 - a), 3)}")
+print("(0.5=sinyal yok | >0.55 anlamlı | >0.6 iyi)\n")
 
+search = RandomizedSearchCV(
+    estimator=model,
+    param_distributions=param_dist,
+    n_iter=25,
+    cv=4,
+    n_jobs=1,
+    scoring="f1_macro",       
+    random_state=42,
+    verbose=1,
+)
 
+with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
+    
+    search.fit(X_train_f, y_train, sample_weight=sample_weight)
 
-search = RandomizedSearchCV(model,param_dist,n_iter=25,cv=4,n_jobs=-1,scoring="average_precision",random_state=42)
+    calibrated_model = CalibratedClassifierCV(
+        estimator=clone(search.best_estimator_),
+        method="sigmoid",  
+        cv=5,
+    )
+    calibrated_model.fit(X_train_f, y_train, sample_weight=sample_weight)
+    proba = calibrated_model.predict_proba(X_test_f)
+    y_pred = calibrated_model.predict(X_test_f)
 
+    class_names = ["ONAY", "MANUEL_ONAY", "RED"]
+    y_test_bin = label_binarize(y_test, classes=[0, 1, 2])
 
+    roc = roc_auc_score(y_test, proba, multi_class="ovr", average="macro")
+    pr_auc = average_precision_score(y_test_bin, proba, average="macro")
+    acc = accuracy_score(y_test, y_pred)
+    precision = precision_score(y_test, y_pred, average="macro", zero_division=0)
+    recall = recall_score(y_test, y_pred, average="macro", zero_division=0)
+    cm = confusion_matrix(y_test, y_pred, labels=[0, 1, 2])
 
-with mlflow.start_run(run_name="xg-boost-first"):
-
-    search.fit(X_train_f,y_train)
-
-    proba = search.predict_proba(X_test_f)[:, 1]
-
-    #print("esik   precision  recall")
-    select_threshold = 0.5
-    #selected = False
-    #for t in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
-    #    pred_t = (proba >= t).astype(int)
-    #    p = precision_score(y_test, pred_t, zero_division=0)
-    #    r = recall_score(y_test, pred_t)
-    #    print(f"{t:<6} {p:.3f}      {r:.3f}")
-    #    if not selected and p >= 0.70:
-    #        select_threshold = t
-    #        selected = True
-    #print("secilen esik:", select_threshold)
-
-
-    roc    = roc_auc_score(y_test, proba)
-    pr_auc = average_precision_score(y_test, proba)   
-    y_pred = (proba >= select_threshold).astype(int)
-    acc    = accuracy_score(y_test, y_pred)            
-    cm     = confusion_matrix(y_test, y_pred)
-    precision = precision_score(y_test, y_pred, zero_division=0)
+    report = classification_report(
+        y_test, y_pred, labels=[0, 1, 2],
+        target_names=class_names, zero_division=0,
+    )
+    report_dict = classification_report(
+        y_test, y_pred, labels=[0, 1, 2],
+        target_names=class_names, zero_division=0, output_dict=True,
+    )
 
     mlflow.log_params(search.best_params_)
-    mlflow.log_metric("roc_auc", roc)
-    mlflow.log_metric("pr_auc",  pr_auc)
-    mlflow.log_metric("accuracy", acc)
-    mlflow.log_metric("precision",precision)
-    mlflow.log_metric("recall", recall_score(y_test, y_pred))
-    mlflow.log_param("select_threshold", select_threshold)
+    mlflow.log_param("data_path", DATA_PATH)
+    mlflow.log_param("target_definition", "multiclass: ONAY=0, MANUEL_ONAY=1, RED=2")
+    mlflow.log_param("split_type", "time_based_80_20")
+    mlflow.log_param("cutoff_date", str(cutoff))
+    mlflow.log_param("class_weight", "balanced (sample_weight)")
+    mlflow.log_param("n_train_claims", len(X_train_f))
+    mlflow.log_param("n_test_claims", len(X_test_f))
+    mlflow.log_param("n_features", X_train_f.shape[1])
 
-    fig, ax = plt.subplots()
-    ConfusionMatrixDisplay(cm, display_labels=["good", "bad"]).plot(ax=ax, cmap="Blues")
+    mlflow.log_metric("roc_auc_ovr_macro", roc)
+    mlflow.log_metric("pr_auc_macro", pr_auc)
+    mlflow.log_metric("accuracy", acc)
+    mlflow.log_metric("precision_macro", precision)
+    mlflow.log_metric("recall_macro", recall)
+
+    for cn in class_names:
+        mlflow.log_metric(f"precision_{cn}", report_dict[cn]["precision"])
+        mlflow.log_metric(f"recall_{cn}", report_dict[cn]["recall"])
+        mlflow.log_metric(f"f1_{cn}", report_dict[cn]["f1-score"])
+
+    mlflow.log_text("\n".join(num_features), "num_features.txt")
+    mlflow.log_text("\n".join(cat_features), "cat_features.txt")
+    mlflow.log_text("\n".join(txt_cols), "tfidf_features.txt")
+    mlflow.log_text(report, "classification_report.txt")
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    ConfusionMatrixDisplay(cm, display_labels=class_names).plot(
+        ax=ax, cmap="Blues", xticks_rotation=45)
+    plt.title("Confusion Matrix (3 sınıf)")
+    plt.tight_layout()
     mlflow.log_figure(fig, "confusion_matrix.png")
     plt.close(fig)
 
-    mlflow.log_text(classification_report(y_test, y_pred), "classification_report.txt")
+    mlflow.sklearn.log_model(
+        sk_model=calibrated_model,
+        name="warranty_risk_model",
+        serialization_format="cloudpickle",
+    )
 
-    mlflow.sklearn.log_model(sk_model=search.best_estimator_,name="warranty_risk_model",serialization_format="cloudpickle")
-
-    print("ROC-AUC:", round(roc, 3))
-    print("PR-AUC :", round(pr_auc, 3), " (baz oran", round(y_test.mean(), 3), ")")
-    print("Confusion matrix:\n", cm)
+    print("Best params:", search.best_params_)
+    print("ROC-AUC (ovr, macro):", round(roc, 3))
+    print("PR-AUC  (macro)     :", round(pr_auc, 3))
+    print("Accuracy            :", round(acc, 3))
+    print("Precision (macro)   :", round(precision, 3))
+    print("Recall (macro)      :", round(recall, 3))
+    print("Confusion matrix (satır=gerçek, sütun=tahmin) [ONAY, MANUEL_ONAY, RED]:\n", cm)
+    print("\nClassification report:\n", report)
