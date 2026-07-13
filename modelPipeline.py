@@ -15,7 +15,17 @@ from sklearn.base import clone
 mlflow.set_experiment("Warranty_Ai")
 
 DATA_PATH = "ford_warranty_synthetic_1m_signal.csv"
-BAD_STATUSES = ["MANUEL_ONAY", "RED"] #manuel onay değil iptal denilebilir asıl veride
+BAD_STATUSES = ["MANUEL_ONAY", "RED"]
+
+USE_CALIBRATION = True 
+
+USE_COLS = [
+    "sq_claim_id", "cd_claim_status_description", "cd_line_type",
+    "wwo_bl_cancellation", "wd_bl_cancellation", "ccd_bl_cancellation", "cce_bl_cancellation",
+    "rf_org_unit_id", "wo_open_date", "dt_registration_date",
+    "cd_vehicle_group", "cd_model", "cd_model_year", "cd_claim_type",
+    "sq_work_order_detail_id", "wo_ch_line_desc",
+]
 
 VAGUE_KEYWORDS = [  # belirsiz arıza metin örnekleri
     "DİĞER", "DIGER",
@@ -36,7 +46,7 @@ def norm(t):
     return str(t).upper().translate(TR)
 
 
-df = pd.read_csv(DATA_PATH, encoding="utf-8-sig")
+df = pd.read_csv(DATA_PATH, encoding="utf-8-sig", usecols=USE_COLS)
 
 df["cd_claim_status_description"] = (
     df["cd_claim_status_description"]
@@ -337,7 +347,7 @@ print("Test  sınıf dağılımı:\n",
 
 
 tfidf = TfidfVectorizer(
-    max_features=500,
+    max_features=100,
     min_df=10,
     ngram_range=(1, 2),
 )
@@ -387,10 +397,10 @@ print("(0.5=sinyal yok | >0.55 anlamlı | >0.6 iyi)\n")
 search = RandomizedSearchCV(
     estimator=model,
     param_distributions=param_dist,
-    n_iter=25,
-    cv=4,
+    n_iter=8,
+    cv=3,
     n_jobs=1,
-    scoring="f1_macro",       
+    scoring="f1_macro",
     random_state=42,
     verbose=1,
 )
@@ -399,14 +409,18 @@ with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
     
     search.fit(X_train_f, y_train, sample_weight=sample_weight)
 
-    calibrated_model = CalibratedClassifierCV(
-        estimator=clone(search.best_estimator_),
-        method="sigmoid",  
-        cv=5,
-    )
-    calibrated_model.fit(X_train_f, y_train, sample_weight=sample_weight)
-    proba = calibrated_model.predict_proba(X_test_f)
-    y_pred = calibrated_model.predict(X_test_f)
+    if USE_CALIBRATION:
+        final_model = CalibratedClassifierCV(
+            estimator=clone(search.best_estimator_),
+            method="sigmoid",
+            cv=5,
+        )
+        final_model.fit(X_train_f, y_train, sample_weight=sample_weight)
+    else:
+        final_model = search.best_estimator_
+
+    proba = final_model.predict_proba(X_test_f)
+    y_pred = final_model.predict(X_test_f)
 
     class_names = ["ONAY", "MANUEL_ONAY", "RED"]
     y_test_bin = label_binarize(y_test, classes=[0, 1, 2])
@@ -433,6 +447,7 @@ with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
     mlflow.log_param("split_type", "time_based_80_20")
     mlflow.log_param("cutoff_date", str(cutoff))
     mlflow.log_param("class_weight", "balanced (sample_weight)")
+    mlflow.log_param("calibration", USE_CALIBRATION)
     mlflow.log_param("n_train_claims", len(X_train_f))
     mlflow.log_param("n_test_claims", len(X_test_f))
     mlflow.log_param("n_features", X_train_f.shape[1])
@@ -462,7 +477,7 @@ with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
     plt.close(fig)
 
     mlflow.sklearn.log_model(
-        sk_model=calibrated_model,
+        sk_model=final_model,
         name="warranty_risk_model",
         serialization_format="cloudpickle",
     )
@@ -475,3 +490,12 @@ with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
     print("Recall (macro)      :", round(recall, 3))
     print("Confusion matrix (satır=gerçek, sütun=tahmin) [ONAY, MANUEL_ONAY, RED]:\n", cm)
     print("\nClassification report:\n", report)
+
+    imp = pd.DataFrame({
+        "feature": X_train_f.columns,
+        "importance": search.best_estimator_.feature_importances_,
+    }).sort_values("importance", ascending=False).reset_index(drop=True)
+
+    print("\n=== Feature importance (gain) — ilk 30 ===")
+    print(imp.head(30).to_string(index=False))
+    mlflow.log_text(imp.to_csv(index=False), "feature_importance.csv")  
