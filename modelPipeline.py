@@ -2,7 +2,6 @@ import pandas as pd
 import numpy as np
 import mlflow
 import matplotlib.pyplot as plt
-from xgboost import XGBClassifier
 from scipy.stats import randint, uniform
 from sklearn.model_selection import RandomizedSearchCV
 from sklearn.metrics import (roc_auc_score,accuracy_score,average_precision_score,confusion_matrix,ConfusionMatrixDisplay,classification_report,precision_score,recall_score)
@@ -11,6 +10,8 @@ from sklearn.preprocessing import label_binarize
 from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.base import clone
+from lightgbm import LGBMClassifier
+from sentence_transformers import SentenceTransformer
 
 mlflow.set_experiment("Warranty_Ai")
 
@@ -18,6 +19,8 @@ DATA_PATH = "ford_warranty_synthetic_1m_signal.csv"
 BAD_STATUSES = ["MANUEL_ONAY", "RED"]
 
 USE_CALIBRATION = True 
+
+TEXT_MODE = "embedding"   # "tfidf" | "embedding" | "both" — metin özelliği kaynağı (kıyas için değiştir)
 
 USE_COLS = [
     "sq_claim_id", "cd_claim_status_description", "cd_line_type",
@@ -323,8 +326,21 @@ if claim_df["target"].isna().any():
     claim_df = claim_df[claim_df["target"].notna()].reset_index(drop=True)
 claim_df["target"] = claim_df["target"].astype(int)
 
+# === Sentence-Transformer embeddings (claim metni -> 384 boyutlu anlamsal vektör) ===
+# Leak YOK: model önceden eğitilmiş, senin etiketlerinden bir şey öğrenmiyor -> tümünü encode etmek serbest.
+# Metin şablonlu olduğu için yalnızca BENZERSIZ metinleri encode edip geri map'liyoruz (çok hızlı).
+if TEXT_MODE in ("embedding", "both"):
+    st_model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2", device="cuda")
+    _texts = claim_df["claim_line_desc"].astype(str).to_numpy()
+    _uniq, _inv = np.unique(_texts, return_inverse=True)
+    print(f"Embedding: {len(_uniq)} benzersiz metin encode ediliyor (toplam {len(_texts)} claim)...")
+    _uniq_emb = st_model.encode(_uniq, batch_size=256, normalize_embeddings=True, show_progress_bar=True)
+    claim_embeddings = _uniq_emb[_inv].astype("float32")   # her claim'e map + bellek için float32
+    embedding_cols = [f"embedding_{i}" for i in range(claim_embeddings.shape[1])]
+    embedding_df = pd.DataFrame(claim_embeddings, columns=embedding_cols, index=claim_df.index)
+
 X = claim_df[num_features + cat_features + line_desc_features]
-y = claim_df["target"]                
+y = claim_df["target"]
 y_bin = claim_df["is_bad"]             
 
 train_mask = claim_df["reg_date"] <= cutoff
@@ -346,45 +362,54 @@ print("Test  sınıf dağılımı:\n",
       y_test.value_counts(normalize=True).round(4).rename(_lbl).to_string())
 
 
-tfidf = TfidfVectorizer(
-    max_features=100,
-    min_df=10,
-    ngram_range=(1, 2),
-)
+# --- Metin özellikleri: TEXT_MODE'a göre TF-IDF ve/veya embedding ---
+text_train_parts = []
+text_test_parts = []
 
-tr_mat = tfidf.fit_transform(X_train["claim_line_desc"])
-te_mat = tfidf.transform(X_test["claim_line_desc"])
+if TEXT_MODE in ("tfidf", "both"):
+    # TF-IDF SADECE train'de fit edilir (leak yok), test yalnız transform edilir
+    tfidf = TfidfVectorizer(max_features=100, min_df=10, ngram_range=(1, 2))
+    tr_mat = tfidf.fit_transform(X_train["claim_line_desc"])
+    te_mat = tfidf.transform(X_test["claim_line_desc"])
+    txt_cols = [f"txt_{w}" for w in tfidf.get_feature_names_out()]
+    text_train_parts.append(pd.DataFrame(tr_mat.toarray(), columns=txt_cols, index=X_train.index))
+    text_test_parts.append(pd.DataFrame(te_mat.toarray(), columns=txt_cols, index=X_test.index))
 
-txt_cols = [f"txt_{w}"for w in tfidf.get_feature_names_out()]
+if TEXT_MODE in ("embedding", "both"):
+    # embedding_df yukarıda TÜM claim'ler için üretildi; index'e göre train/test'e böl (leak yok)
+    text_train_parts.append(embedding_df.loc[X_train.index])
+    text_test_parts.append(embedding_df.loc[X_test.index])
 
-tr = pd.DataFrame(tr_mat.toarray(), columns=txt_cols, index=X_train.index)
-te = pd.DataFrame(te_mat.toarray(), columns=txt_cols, index=X_test.index)
+text_cols = [c for part in text_train_parts for c in part.columns]  # txt_* ve/veya embedding_*
 
-X_train_f = pd.concat([X_train[num_features + cat_features], tr], axis=1)
-X_test_f = pd.concat([X_test[num_features + cat_features], te], axis=1)
+X_train_f = pd.concat([X_train[num_features + cat_features]] + text_train_parts, axis=1)
+X_test_f = pd.concat([X_test[num_features + cat_features]] + text_test_parts, axis=1)
+print(f"TEXT_MODE={TEXT_MODE} | toplam feature sayısı: {X_train_f.shape[1]}")
 
 
 sample_weight = compute_sample_weight(class_weight="balanced", y=y_train)
 
-model = XGBClassifier(
+model = LGBMClassifier(
     random_state=42,
-    objective="multi:softprob",
-    eval_metric="mlogloss",
-    n_jobs=1,
-    enable_categorical=True,    
-    tree_method="hist",
-    device="cuda"
+    objective="multiclass",
+    n_jobs=-1,
+    subsample_freq=1,
+    importance_type="gain",
+    device="cpu",
+    verbose=-1,
 )
 
 param_dist = {
     "n_estimators": randint(200, 600),
-    "max_depth": randint(3, 10),
+    "num_leaves": randint(15, 128),       
+    "max_depth": randint(3, 12),
     "learning_rate": uniform(0.01, 0.29),
     "subsample": uniform(0.6, 0.4),
     "colsample_bytree": uniform(0.6, 0.4),
-    "min_child_weight": randint(1, 10),
-    "gamma": uniform(0, 5),
+    "min_child_samples": randint(5, 60),  
+    "min_split_gain": uniform(0.0, 0.5), 
     "reg_lambda": uniform(1, 9),
+    "reg_alpha": uniform(0.0, 5.0),        
 }
 
 print("=== uni-AUC (train, binary: bad=MANUEL_ONAY+RED vs ONAY) — feature sinyali ===")
@@ -405,7 +430,7 @@ search = RandomizedSearchCV(
     verbose=1,
 )
 
-with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
+with mlflow.start_run(run_name="lightgbm_first"):
     
     search.fit(X_train_f, y_train, sample_weight=sample_weight)
 
@@ -465,7 +490,7 @@ with mlflow.start_run(run_name="xgboost_multiclass_calibrated_sigmoid"):
 
     mlflow.log_text("\n".join(num_features), "num_features.txt")
     mlflow.log_text("\n".join(cat_features), "cat_features.txt")
-    mlflow.log_text("\n".join(txt_cols), "tfidf_features.txt")
+    mlflow.log_text("\n".join(text_cols), "text_features.txt")
     mlflow.log_text(report, "classification_report.txt")
 
     fig, ax = plt.subplots(figsize=(6, 5))
