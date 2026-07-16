@@ -11,7 +11,6 @@ from sklearn.metrics import (roc_auc_score, accuracy_score, average_precision_sc
                              brier_score_loss)
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import label_binarize
-from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.base import clone
 from lightgbm import LGBMClassifier
@@ -26,6 +25,7 @@ _ap.add_argument("--text-mode", default="embedding", choices=["tfidf", "embeddin
                  help="metin ozelligi kaynagi")
 _ap.add_argument("--n-iter", type=int, default=30, help="RandomizedSearchCV deneme sayisi")
 _ap.add_argument("--no-calibration", action="store_true", help="kalibrasyonu kapat")
+_ap.add_argument("--shap", action="store_true", help="SHAP ile gercek feature katkisi (yavas; pip install shap)")
 _args, _ = _ap.parse_known_args()
 
 DATA_PATH = _args.data
@@ -33,11 +33,12 @@ BAD_STATUSES = ["MANUEL_ONAY", "RED"]
 USE_CALIBRATION = not _args.no_calibration
 TEXT_MODE = _args.text_mode          # "tfidf" | "embedding" | "both" | "none"
 N_ITER = _args.n_iter
+USE_SHAP = _args.shap
 
 USE_COLS = [
     "sq_claim_id", "cd_claim_status_description", "cd_line_type",
     "wwo_bl_cancellation", "wd_bl_cancellation", "ccd_bl_cancellation", "cce_bl_cancellation",
-    "rf_org_unit_id", "wo_open_date", "dt_registration_date",
+    "rf_org_unit_id", "wo_open_date", "dt_registration_date", "dt_completed_date",
     "cd_vehicle_group", "cd_model", "cd_model_year", "cd_claim_type",
     "sq_work_order_detail_id", "wo_ch_line_desc",
 ]
@@ -99,6 +100,12 @@ if _skipped:
 
 df = pd.read_csv(DATA_PATH, encoding="utf-8-sig", usecols=_use)
 
+# Bayi sonuc oranlari icin: sonuc kayitta degil, KARAR aninda bilinir
+HAS_COMP_DATE = "dt_completed_date" in df.columns
+if not HAS_COMP_DATE:
+    print("UYARI: dt_completed_date yok -> bayi sonuc oranlari kayit tarihine gore hesaplanacak.")
+    print("       Skorlama aninda henuz verilmemis kararlar da sayilir (point-in-time sizinti).")
+
 # wo_ch_line_desc yi fixencode yapıp türkçe kullanıma çekilir
 if "wo_ch_line_desc" in df.columns:
     df["wo_ch_line_desc"] = fix_encoding(df["wo_ch_line_desc"].astype("string").fillna("")).astype(str) #NaN yerleri boş metin yap en son str çevir
@@ -132,7 +139,7 @@ else:
     df["is_cancelled"] = 0
 
 
-claim_df = df.groupby("sq_claim_id").agg(
+_claim_aggs = dict(
     is_bad=("is_bad", "first"),
     status=("cd_claim_status_description", "first"),
     is_cancelled=("is_cancelled", "max"),
@@ -147,12 +154,18 @@ claim_df = df.groupby("sq_claim_id").agg(
     n_parts=("is_part", "sum"),
     n_labor=("is_labor", "sum"),
     n_details=("sq_work_order_detail_id", "nunique"),
-).reset_index()
+)
+if HAS_COMP_DATE:
+    _claim_aggs["comp_date"] = ("dt_completed_date", "max")  # karar tarihi: bayi oranlarinin zaman ekseni
+
+claim_df = df.groupby("sq_claim_id").agg(**_claim_aggs).reset_index()
 
 # Düzün tarhi formatlama
 claim_df["wo_open_date"] = pd.to_datetime(claim_df["wo_open_date"], errors="coerce")
 claim_df["reg_date"] = pd.to_datetime(claim_df["reg_date"], errors="coerce")
 claim_df["model_year"] = pd.to_numeric(claim_df["model_year"], errors="coerce")
+if HAS_COMP_DATE:
+    claim_df["comp_date"] = pd.to_datetime(claim_df["comp_date"], errors="coerce")
 
 # Delay günlerini belirleme
 claim_df["reg_delay_days"] = (claim_df["reg_date"] - claim_df["wo_open_date"]).dt.days # claim açılışı - iş emri açılışı
@@ -230,24 +243,7 @@ global_red_rate = claim_df.loc[_train_period, "is_red"].mean()
 global_manual_rate = claim_df.loc[_train_period, "is_manual"].mean()
 global_cancel_rate = claim_df.loc[_train_period, "is_cancelled"].mean()
 
-dealer_group = claim_df.groupby("dealer_id")
-dealer_prior_count = dealer_group.cumcount()
-
-# Burada şuana kadar olan eski sonuçlarını şuan ki halini saymadan toplanır
-dealer_prior_bad_sum = dealer_group["is_bad"].cumsum() - claim_df["is_bad"]
-dealer_prior_red_sum = dealer_group["is_red"].cumsum() - claim_df["is_red"]
-dealer_prior_manual_sum = dealer_group["is_manual"].cumsum() - claim_df["is_manual"]
-dealer_prior_cancel_sum = dealer_group["is_cancelled"].cumsum() - claim_df["is_cancelled"]
-
-claim_df["dealer_prior_claim_count"] = dealer_prior_count   
-claim_df["dealer_prior_bad_rate_smooth"] = (dealer_prior_bad_sum + alpha * global_bad_rate) / (dealer_prior_count + alpha)
-claim_df["dealer_prior_red_rate"] = (dealer_prior_red_sum + alpha * global_red_rate) / (dealer_prior_count + alpha)
-claim_df["dealer_prior_manual_rate"] = (dealer_prior_manual_sum + alpha * global_manual_rate) / (dealer_prior_count + alpha)
-claim_df["dealer_prior_withdrawal_rate"] = (dealer_prior_cancel_sum + alpha * global_cancel_rate) / (dealer_prior_count + alpha)
-claim_df["dealer_prior_withdrawal_count"] = dealer_prior_cancel_sum
-
-
-# Bayinin geçmiş red/manuel oranı 
+# Bayinin geçmiş red/manuel oranı
 def add_dealer_window_features(dealer_data):
     # include_groups=False kullanıldığı için bayi anahtarını çıktı kolonuna geri ekle.
     dealer_id = dealer_data.name
@@ -264,26 +260,52 @@ def add_dealer_window_features(dealer_data):
     left_90 = window_left(90)
     left_180 = window_left(180)
 
-    # Son günü çıkarır
+    # ADET: claim kaydedilir edilmez bilinir -> kayit tarihi ekseni dogru
     count_30 = row_position - left_30
     count_90 = row_position - left_90
     count_180 = row_position - left_180
-
-    def previous_window_sum(column, left_positions):
-        values = dealer_data[column].to_numpy()
-        cumulative = np.concatenate([[0], np.cumsum(values)])
-        return cumulative[row_position] - cumulative[left_positions]
-
-    bad_30 = previous_window_sum("is_bad", left_30)
-    bad_180 = previous_window_sum("is_bad", left_180)
-    red_30 = previous_window_sum("is_red", left_30)
-    red_180 = previous_window_sum("is_red", left_180)
-    manual_30 = previous_window_sum("is_manual", left_30)
-    manual_180 = previous_window_sum("is_manual", left_180)
-    cancel_30 = previous_window_sum("is_cancelled", left_30)
-    cancel_180 = previous_window_sum("is_cancelled", left_180)
-
     previous_count = count_180 - count_30
+
+    # SONUC: ancak dt_completed_date'te bilinir -> pencereyi KARAR tarihine kur
+    if HAS_COMP_DATE:
+        comp = dealer_data["comp_date"].values.astype("datetime64[ns]").astype("int64")
+        comp = np.where(dealer_data["comp_date"].isna().to_numpy(), np.iinfo(np.int64).max, comp)  # karari yok = hic bilinmez
+        order = np.argsort(comp, kind="mergesort")
+        axis = comp[order]                                 # karar tarihi ekseni
+        known = np.searchsorted(axis, dates, side="left")  # skorlama aninda karari inmis olanlar
+    else:
+        order = row_position
+        axis = dates                                       # comp_date yoksa eski davranis (sizintili)
+        known = row_position
+
+    decided_left_30 = np.searchsorted(axis, dates - 30 * day_ns, side="left")
+    decided_left_180 = np.searchsorted(axis, dates - 180 * day_ns, side="left")
+
+    def known_sum(column, left_positions):
+        values = dealer_data[column].to_numpy()[order]
+        cumulative = np.concatenate([[0], np.cumsum(values)])
+        return cumulative[known] - cumulative[left_positions]
+
+    # Oranin paydasi da ayni kumeden gelmeli: pay/payda hep "karari inmis" claim'ler
+    known_count_30 = known - decided_left_30
+    known_count_180 = known - decided_left_180
+    known_previous_count = known_count_180 - known_count_30
+
+    zero = np.zeros(len(dealer_data), dtype=int)
+    prior_bad = known_sum("is_bad", zero)
+    prior_red = known_sum("is_red", zero)
+    prior_manual = known_sum("is_manual", zero)
+    prior_cancel = known_sum("is_cancelled", zero)
+
+    bad_30 = known_sum("is_bad", decided_left_30)
+    bad_180 = known_sum("is_bad", decided_left_180)
+    red_30 = known_sum("is_red", decided_left_30)
+    red_180 = known_sum("is_red", decided_left_180)
+    manual_30 = known_sum("is_manual", decided_left_30)
+    manual_180 = known_sum("is_manual", decided_left_180)
+    cancel_30 = known_sum("is_cancelled", decided_left_30)
+    cancel_180 = known_sum("is_cancelled", decided_left_180)
+
     previous_bad = bad_180 - bad_30
     previous_red = red_180 - red_30
     previous_manual = manual_180 - manual_30
@@ -296,15 +318,23 @@ def add_dealer_window_features(dealer_data):
     dealer_data["dealer_claim_count_last_180d"] = count_180
     dealer_data["dealer_claim_count_previous_150d"] = previous_count
 
-    dealer_data["dealer_recent_bad_rate_30d"] = (bad_30 + window_alpha * global_bad_rate) / (count_30 + window_alpha)
-    dealer_data["dealer_recent_red_rate_30d"] = (red_30 + window_alpha * global_red_rate) / (count_30 + window_alpha)
-    dealer_data["dealer_recent_manual_rate_30d"] = (manual_30 + window_alpha * global_manual_rate) / (count_30 + window_alpha)
-    dealer_data["dealer_recent_withdrawal_rate_30d"] = (cancel_30 + window_alpha * global_cancel_rate) / (count_30 + window_alpha)
+    # Tüm geçmiş oranları (adet bilinir, sonuç sadece karari inmislerden)
+    dealer_data["dealer_prior_claim_count"] = row_position
+    dealer_data["dealer_prior_bad_rate_smooth"] = (prior_bad + alpha * global_bad_rate) / (known + alpha)
+    dealer_data["dealer_prior_red_rate"] = (prior_red + alpha * global_red_rate) / (known + alpha)
+    dealer_data["dealer_prior_manual_rate"] = (prior_manual + alpha * global_manual_rate) / (known + alpha)
+    dealer_data["dealer_prior_withdrawal_rate"] = (prior_cancel + alpha * global_cancel_rate) / (known + alpha)
+    dealer_data["dealer_prior_withdrawal_count"] = prior_cancel
 
-    dealer_data["dealer_previous_bad_rate"] = (previous_bad + window_alpha * global_bad_rate) / (previous_count + window_alpha)
-    dealer_data["dealer_previous_red_rate"] = (previous_red + window_alpha * global_red_rate) / (previous_count + window_alpha)
-    dealer_data["dealer_previous_manual_rate"] = (previous_manual + window_alpha * global_manual_rate) / (previous_count + window_alpha)
-    dealer_data["dealer_previous_withdrawal_rate"] = (previous_cancel + window_alpha * global_cancel_rate) / (previous_count + window_alpha)
+    dealer_data["dealer_recent_bad_rate_30d"] = (bad_30 + window_alpha * global_bad_rate) / (known_count_30 + window_alpha)
+    dealer_data["dealer_recent_red_rate_30d"] = (red_30 + window_alpha * global_red_rate) / (known_count_30 + window_alpha)
+    dealer_data["dealer_recent_manual_rate_30d"] = (manual_30 + window_alpha * global_manual_rate) / (known_count_30 + window_alpha)
+    dealer_data["dealer_recent_withdrawal_rate_30d"] = (cancel_30 + window_alpha * global_cancel_rate) / (known_count_30 + window_alpha)
+
+    dealer_data["dealer_previous_bad_rate"] = (previous_bad + window_alpha * global_bad_rate) / (known_previous_count + window_alpha)
+    dealer_data["dealer_previous_red_rate"] = (previous_red + window_alpha * global_red_rate) / (known_previous_count + window_alpha)
+    dealer_data["dealer_previous_manual_rate"] = (previous_manual + window_alpha * global_manual_rate) / (known_previous_count + window_alpha)
+    dealer_data["dealer_previous_withdrawal_rate"] = (previous_cancel + window_alpha * global_cancel_rate) / (known_previous_count + window_alpha)
 
     dealer_data["dealer_bad_rate_change"] = dealer_data["dealer_recent_bad_rate_30d"] - dealer_data["dealer_previous_bad_rate"]
     dealer_data["dealer_red_rate_change"] = dealer_data["dealer_recent_red_rate_30d"] - dealer_data["dealer_previous_red_rate"]
@@ -538,12 +568,13 @@ X_test_f = pd.concat([X_test[num_features + cat_features]] + text_test_parts, ax
 print(f"TEXT_MODE={TEXT_MODE} | toplam feature sayısı: {X_train_f.shape[1]}")
 
 
-sample_weight = compute_sample_weight(class_weight="balanced", y=y_train)
-
 model = LGBMClassifier(
     random_state=42,
     objective="multiclass",
+    class_weight="balanced",
     n_jobs=-1,
+    max_depth=-1,        
+    min_split_gain=0.0,
     subsample_freq=1,
     importance_type="gain",
     device="cpu",
@@ -553,12 +584,10 @@ model = LGBMClassifier(
 param_dist = {
     "n_estimators": randint(200, 600),
     "num_leaves": randint(15, 128),
-    "max_depth": randint(3, 12),
     "learning_rate": uniform(0.01, 0.29),
     "subsample": uniform(0.6, 0.4),
     "colsample_bytree": uniform(0.6, 0.4),
     "min_child_samples": randint(5, 60),
-    "min_split_gain": uniform(0.0, 0.5),
     "reg_lambda": uniform(1, 9),
     "reg_alpha": uniform(0.0, 5.0),
 }
@@ -570,14 +599,14 @@ search = RandomizedSearchCV(
     n_iter=N_ITER,
     cv=TimeSeriesSplit(n_splits=4),
     n_jobs=1,
-    scoring="f1_macro",
+    scoring="neg_log_loss",
     random_state=42,
     verbose=1,
 )
 
-with mlflow.start_run(run_name="lightgbm_claude_general"):
+with mlflow.start_run(run_name="lightgbm_shap"):
 
-    search.fit(X_train_f, y_train, sample_weight=sample_weight)
+    search.fit(X_train_f, y_train)
 
     if USE_CALIBRATION:
         final_model = CalibratedClassifierCV(
@@ -585,7 +614,7 @@ with mlflow.start_run(run_name="lightgbm_claude_general"):
             method="sigmoid",
             cv=5,
         )
-        final_model.fit(X_train_f, y_train, sample_weight=sample_weight)
+        final_model.fit(X_train_f, y_train)
     else:
         final_model = search.best_estimator_
 
@@ -621,7 +650,7 @@ with mlflow.start_run(run_name="lightgbm_claude_general"):
     mlflow.log_param("split_type", "time_based_80_20 + TimeSeriesSplit CV")
     mlflow.log_param("cutoff_date", str(cutoff))
     mlflow.log_param("text_mode", TEXT_MODE)
-    mlflow.log_param("class_weight", "balanced (sample_weight)")
+    mlflow.log_param("class_weight", "balanced (LGBMClassifier class_weight)")
     mlflow.log_param("calibration", USE_CALIBRATION)
     mlflow.log_param("n_train_claims", len(X_train_f))
     mlflow.log_param("n_test_claims", len(X_test_f))
@@ -679,3 +708,40 @@ with mlflow.start_run(run_name="lightgbm_claude_general"):
     print("NOT: gain, yuksek-kardinaliteli kolonlari abartir; gercek etkiyi ablation ile dogrula.")
     print(imp.head(30).to_string(index=False))
     mlflow.log_text(imp.to_csv(index=False), "feature_importance.csv")
+
+    # SHAP gercek feature katkisi 
+    if USE_SHAP:
+        try:
+            import shap
+            _Xs = X_test_f.sample(min(2000, len(X_test_f)), random_state=42)   # her örnek yerine 2000 tane alınır
+            _sv = shap.TreeExplainer(search.best_estimator_).shap_values(_Xs)  # ham agac alınır kalibreli hali değil
+            # eski shap liste, yeni shap 3B dizi doner -> ikisini de listeye cevir
+            _sv_list = _sv if isinstance(_sv, list) else [_sv[:, :, k] for k in range(_sv.shape[2])]
+            _abs = np.mean([np.abs(v) for v in _sv_list], axis=0)
+            shap_imp = (pd.DataFrame({"feature": _Xs.columns, "mean_abs_shap": _abs.mean(axis=0)})
+                        .sort_values("mean_abs_shap", ascending=False).reset_index(drop=True))
+            print(f"\n=== SHAP importance (ortalama |SHAP|, {len(_Xs)} ornek) — ilk 20 ===")
+            print("NOT: gain'in aksine gercek katkiyi olcer.")
+            print(shap_imp.head(20).to_string(index=False))
+            mlflow.log_text(shap_imp.to_csv(index=False), "shap_importance.csv")
+
+            # Grafik icin kategorikleri koda cevir (renk gradyani sayisal ister)
+            _Xp = _Xs.copy()
+            for _c in _Xp.columns:
+                if str(_Xp[_c].dtype) == "category":
+                    _Xp[_c] = _Xp[_c].cat.codes
+            # 3 sinif icin genel onem 
+            shap.summary_plot(_sv_list, _Xp, plot_type="bar", class_names=class_names,
+                              max_display=20, show=False)
+            mlflow.log_figure(plt.gcf(), "shap_summary_bar.png")
+            plt.close()
+            # Sinif bazli beeswarm: yon + dagilim (RED=2, MANUEL_ONAY=1)
+            for _k, _name in [(2, "RED"), (1, "MANUEL")]:
+                shap.summary_plot(_sv_list[_k], _Xp, max_display=20, show=False)
+                mlflow.log_figure(plt.gcf(), f"shap_beeswarm_{_name}.png")
+                plt.close()
+            print("SHAP grafikleri MLflow'a kaydedildi (summary_bar + beeswarm_RED/MANUEL).")
+        except ImportError:
+            print("UYARI: shap kurulu degil -> atlandi (pip install shap)")
+        except Exception as e:
+            print("UYARI: SHAP hesaplanamadi ->", e)
