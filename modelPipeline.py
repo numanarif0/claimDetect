@@ -46,7 +46,7 @@ USE_COLS = [
 #Kesin kullanılması gereken columnlar
 REQUIRED_COLS = [
     "sq_claim_id", "cd_claim_status_description", "cd_line_type",
-    "rf_org_unit_id", "wo_open_date", "dt_registration_date",
+    "rf_org_unit_id", "wo_open_date", "dt_registration_date", "dt_completed_date",
     "cd_vehicle_group", "cd_model", "cd_model_year", "cd_claim_type",
     "sq_work_order_detail_id", "wo_ch_line_desc",
 ]
@@ -100,12 +100,6 @@ if _skipped:
 
 df = pd.read_csv(DATA_PATH, encoding="utf-8-sig", usecols=_use)
 
-# Bayi sonuc oranlari icin: sonuc kayitta degil, KARAR aninda bilinir
-HAS_COMP_DATE = "dt_completed_date" in df.columns
-if not HAS_COMP_DATE:
-    print("UYARI: dt_completed_date yok -> bayi sonuc oranlari kayit tarihine gore hesaplanacak.")
-    print("       Skorlama aninda henuz verilmemis kararlar da sayilir (point-in-time sizinti).")
-
 # wo_ch_line_desc yi fixencode yapıp türkçe kullanıma çekilir
 if "wo_ch_line_desc" in df.columns:
     df["wo_ch_line_desc"] = fix_encoding(df["wo_ch_line_desc"].astype("string").fillna("")).astype(str) #NaN yerleri boş metin yap en son str çevir
@@ -139,13 +133,14 @@ else:
     df["is_cancelled"] = 0
 
 
-_claim_aggs = dict(
+claim_df = df.groupby("sq_claim_id").agg(
     is_bad=("is_bad", "first"),
     status=("cd_claim_status_description", "first"),
     is_cancelled=("is_cancelled", "max"),
     dealer_id=("rf_org_unit_id", "first"),
     wo_open_date=("wo_open_date", "first"),
     reg_date=("dt_registration_date", "first"),
+    comp_date=("dt_completed_date", "max"),   # karar tarihi: bayi oranlarinin zaman ekseni
     vehicle_group=("cd_vehicle_group", "first"),
     model=("cd_model", "first"),
     model_year=("cd_model_year", "first"),
@@ -154,18 +149,13 @@ _claim_aggs = dict(
     n_parts=("is_part", "sum"),
     n_labor=("is_labor", "sum"),
     n_details=("sq_work_order_detail_id", "nunique"),
-)
-if HAS_COMP_DATE:
-    _claim_aggs["comp_date"] = ("dt_completed_date", "max")  # karar tarihi: bayi oranlarinin zaman ekseni
-
-claim_df = df.groupby("sq_claim_id").agg(**_claim_aggs).reset_index()
+).reset_index()
 
 # Düzün tarhi formatlama
 claim_df["wo_open_date"] = pd.to_datetime(claim_df["wo_open_date"], errors="coerce")
 claim_df["reg_date"] = pd.to_datetime(claim_df["reg_date"], errors="coerce")
+claim_df["comp_date"] = pd.to_datetime(claim_df["comp_date"], errors="coerce")
 claim_df["model_year"] = pd.to_numeric(claim_df["model_year"], errors="coerce")
-if HAS_COMP_DATE:
-    claim_df["comp_date"] = pd.to_datetime(claim_df["comp_date"], errors="coerce")
 
 # Delay günlerini belirleme
 claim_df["reg_delay_days"] = (claim_df["reg_date"] - claim_df["wo_open_date"]).dt.days # claim açılışı - iş emri açılışı
@@ -267,16 +257,11 @@ def add_dealer_window_features(dealer_data):
     previous_count = count_180 - count_30
 
     # SONUC: ancak dt_completed_date'te bilinir -> pencereyi KARAR tarihine kur
-    if HAS_COMP_DATE:
-        comp = dealer_data["comp_date"].values.astype("datetime64[ns]").astype("int64")
-        comp = np.where(dealer_data["comp_date"].isna().to_numpy(), np.iinfo(np.int64).max, comp)  # karari yok = hic bilinmez
-        order = np.argsort(comp, kind="mergesort")
-        axis = comp[order]                                 # karar tarihi ekseni
-        known = np.searchsorted(axis, dates, side="left")  # skorlama aninda karari inmis olanlar
-    else:
-        order = row_position
-        axis = dates                                       # comp_date yoksa eski davranis (sizintili)
-        known = row_position
+    comp = dealer_data["comp_date"].values.astype("datetime64[ns]").astype("int64")
+    comp = np.where(dealer_data["comp_date"].isna().to_numpy(), np.iinfo(np.int64).max, comp)  # karari yok = hic bilinmez
+    order = np.argsort(comp, kind="mergesort")
+    axis = comp[order]                                 # karar tarihi ekseni
+    known = np.searchsorted(axis, dates, side="left")  # skorlama aninda karari inmis olanlar
 
     decided_left_30 = np.searchsorted(axis, dates - 30 * day_ns, side="left")
     decided_left_180 = np.searchsorted(axis, dates - 180 * day_ns, side="left")
@@ -585,7 +570,7 @@ param_dist = {
     "n_estimators": randint(200, 600),
     "num_leaves": randint(15, 128),
     "learning_rate": uniform(0.01, 0.29),
-    "subsample": uniform(0.6, 0.4),
+    "subsample": uniform(0.6, 0.4), 
     "colsample_bytree": uniform(0.6, 0.4),
     "min_child_samples": randint(5, 60),
     "reg_lambda": uniform(1, 9),
@@ -709,13 +694,11 @@ with mlflow.start_run(run_name="lightgbm_shap"):
     print(imp.head(30).to_string(index=False))
     mlflow.log_text(imp.to_csv(index=False), "feature_importance.csv")
 
-    # SHAP gercek feature katkisi 
     if USE_SHAP:
         try:
             import shap
-            _Xs = X_test_f.sample(min(2000, len(X_test_f)), random_state=42)   # her örnek yerine 2000 tane alınır
-            _sv = shap.TreeExplainer(search.best_estimator_).shap_values(_Xs)  # ham agac alınır kalibreli hali değil
-            # eski shap liste, yeni shap 3B dizi doner -> ikisini de listeye cevir
+            _Xs = X_test_f.sample(min(2000, len(X_test_f)), random_state=42)  
+            _sv = shap.TreeExplainer(search.best_estimator_).shap_values(_Xs)  
             _sv_list = _sv if isinstance(_sv, list) else [_sv[:, :, k] for k in range(_sv.shape[2])]
             _abs = np.mean([np.abs(v) for v in _sv_list], axis=0)
             shap_imp = (pd.DataFrame({"feature": _Xs.columns, "mean_abs_shap": _abs.mean(axis=0)})
@@ -725,17 +708,14 @@ with mlflow.start_run(run_name="lightgbm_shap"):
             print(shap_imp.head(20).to_string(index=False))
             mlflow.log_text(shap_imp.to_csv(index=False), "shap_importance.csv")
 
-            # Grafik icin kategorikleri koda cevir (renk gradyani sayisal ister)
             _Xp = _Xs.copy()
             for _c in _Xp.columns:
                 if str(_Xp[_c].dtype) == "category":
                     _Xp[_c] = _Xp[_c].cat.codes
-            # 3 sinif icin genel onem 
             shap.summary_plot(_sv_list, _Xp, plot_type="bar", class_names=class_names,
                               max_display=20, show=False)
             mlflow.log_figure(plt.gcf(), "shap_summary_bar.png")
             plt.close()
-            # Sinif bazli beeswarm: yon + dagilim (RED=2, MANUEL_ONAY=1)
             for _k, _name in [(2, "RED"), (1, "MANUEL")]:
                 shap.summary_plot(_sv_list[_k], _Xp, max_display=20, show=False)
                 mlflow.log_figure(plt.gcf(), f"shap_beeswarm_{_name}.png")
@@ -745,3 +725,5 @@ with mlflow.start_run(run_name="lightgbm_shap"):
             print("UYARI: shap kurulu degil -> atlandi (pip install shap)")
         except Exception as e:
             print("UYARI: SHAP hesaplanamadi ->", e)
+
+
