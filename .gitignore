@@ -59,3 +59,15 @@ LiveDatasetExample/claim_ground_truth.csv
 LiveDatasetExample/incoming_claim_stream.csv
 LiveDatasetExample/claim_inference_snapshot.csv
 cb.py
+
+# ============================================================
+#  Eski / kullanılmayan scriptler — tek aktif dosya modelPipeline.py
+# ============================================================
+Sentence_transformerTest.py
+feature_analysis.py
+modelPipeline_old.py
+modelPipeline_updated.py
+modelPipelinev1.py
+modelTrainv0.py
+train1.py
+warrantyFeature.ipynb
